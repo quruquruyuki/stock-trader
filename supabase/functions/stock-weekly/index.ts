@@ -12,8 +12,9 @@ const NAME: Record<string, string> = { VIX: "VIX", NKVI: "日経VI" };
 async function marketLine() {
   const parts: string[] = [];
   for (const s of ["NKVI", "VIX"]) {
-    const { data } = await db.from("st_prices").select("c").eq("market", "IX").eq("symbol", s).order("d", { ascending: false }).limit(1).maybeSingle();
-    if (data?.c) { const [lo, hi] = LEVEL[s]; parts.push(`${NAME[s]} ${Number(data.c).toFixed(1)}（${data.c < lo ? "平常" : data.c < hi ? "警戒" : "強い警戒"}）`); }
+    const { data } = await db.from("st_prices").select("d,c").eq("market", "IX").eq("symbol", s).order("d", { ascending: false }).limit(1).maybeSingle();
+    // 何日の値かも書く（取り込みが止まっていると、古い値を今週の値と読み違えるため）
+    if (data?.c) { const [lo, hi] = LEVEL[s]; parts.push(`${NAME[s]} ${Number(data.c).toFixed(1)}（${data.c < lo ? "平常" : data.c < hi ? "警戒" : "強い警戒"}・${Number(data.d.slice(5, 7))}/${Number(data.d.slice(8, 10))}）`); }
   }
   return parts.length ? `市況：${parts.join("／")}` : "";
 }

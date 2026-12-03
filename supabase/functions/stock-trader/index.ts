@@ -42,6 +42,9 @@ class HttpError extends Error { constructor(public status: number, message: stri
 type Bar = { d: string; o: number; h: number; l: number; c: number; v: number };
 type Market = "JP" | "US" | "IX"; // IX = 指標（恐怖指数、金利、為替、原油など）
 const REFRESH_MS = 3 * 60 * 60 * 1000; // 3時間以内に取得済みなら取り直さない
+// 模擬取引の実行（毎日の自動実行・更新ボタン）では、15分より前の取得なら取り直す
+// （引け前にアプリを開いて取得した直後に自動実行が来ると、その日の株価を取りに行かず半日遅れていたため）
+const RUN_REFRESH_MS = 15 * 60 * 1000;
 
 /* ---------- 株価の取得 ---------- */
 async function getJson(url: string, init: RequestInit, label: string) {
@@ -155,9 +158,9 @@ function cleanSymbol(market: Market, s: string) {
 }
 
 // 足りない株価を取ってきて保存する
-async function ensure(market: Market, symbol: string, force = false) {
+async function ensure(market: Market, symbol: string, force = false, maxAgeMs = REFRESH_MS) {
   const { data: row } = await db.from("st_symbols").select("*").eq("market", market).eq("symbol", symbol).maybeSingle();
-  if (!force && row?.last_fetched && Date.now() - Date.parse(row.last_fetched) < REFRESH_MS) return row;
+  if (!force && row?.last_fetched && Date.now() - Date.parse(row.last_fetched) < maxAgeMs) return row;
   let from: string | null = null;
   if (row?.last_date) { const d = new Date(row.last_date); d.setDate(d.getDate() - 10); from = d.toISOString().slice(0, 10); }
   const { bars, name } = market === "IX" ? await fetchIX(symbol, from) : market === "JP" ? await fetchJP(symbol, from) : await fetchUS(symbol, from);
@@ -233,12 +236,30 @@ const extraKeys = (cfg: any): string[] => [...new Set([
   ...((STRATEGIES as any)[cfg.strategy]?.needsVol && cfg.fearSym ? ["IX:" + cfg.fearSym] : []),
 ])] as string[];
 // data["US:GLD"] や data["IX:VIX"] のような名前で足す
-async function addExtra(cfg: any, data: Record<string, Bar[]>, from: string | null, errors?: string[]) {
+async function addExtra(cfg: any, data: Record<string, Bar[]>, from: string | null, errors?: string[], maxAgeMs = REFRESH_MS) {
   for (const key of extraKeys(cfg)) {
     const [m, sym] = key.split(":");
-    try { await ensure(m as Market, sym); data[key] = await loadBars(m as Market, sym, from); if (!data[key].length) throw new Error("データがありません"); }
+    try { await ensure(m as Market, sym, false, maxAgeMs); data[key] = await loadBars(m as Market, sym, from); if (!data[key].length) throw new Error("データがありません"); }
     catch (e) { const msg = `${key}: ${e instanceof Error ? e.message : e}`; if (errors) errors.push(msg); else throw new HttpError(400, msg); }
   }
+}
+
+// 売買する銘柄の株価が全部そろっている最後の日。
+// 1銘柄だけ遅れて届いた日を先に進めると、その銘柄のその日は二度と処理されない（売買を取りこぼす）ので、そろうまで待つ。
+// ただし、ほかより7日以上新しい株価がない銘柄（売買停止・上場廃止・取得エラーが続くなど）は待たない
+const STALE_DAYS = 7;
+function readyDate(symbols: string[], data: Record<string, Bar[]>) {
+  const last: Record<string, string> = {};
+  for (const s of symbols) { const b = data[s]; if (b?.length) last[s] = b[b.length - 1].d; }
+  const ds = Object.values(last).sort();
+  if (!ds.length) return { to: null as string | null, waiting: [] as string[], stale: [] as string[] };
+  const newest = ds[ds.length - 1];
+  const lim = new Date(newest + "T00:00:00Z"); lim.setUTCDate(lim.getUTCDate() - STALE_DAYS);
+  const limS = lim.toISOString().slice(0, 10);
+  const stale = Object.keys(last).filter(s => last[s] < limS);
+  const to = Object.values(last).filter(d => d >= limS).sort()[0];
+  const waiting = Object.keys(last).filter(s => last[s] === to && to < newest);
+  return { to, waiting, stale };
 }
 
 async function createBot(userId: string, body: any) {
@@ -248,11 +269,13 @@ async function createBot(userId: string, body: any) {
   const { symbols: got, errors } = await bars(market, cfg.symbols, lookbackFrom(null));
   if (Object.keys(errors).length) throw new HttpError(400, Object.values(errors)[0]);
   // 最新の1日ぶんから判定を始める（今日の終値でシグナルを見て、次の営業日の始値で約定）
-  const dates = [...new Set(cfg.symbols.flatMap((s: string) => got[s].bars.map(b => b.d)))].sort() as string[];
+  const data: Record<string, Bar[]> = Object.fromEntries(Object.entries(got).map(([k, v]) => [k, v.bars]));
+  // 全銘柄の株価がそろった最後の日の、ひとつ前から始める
+  const { to } = readyDate(cfg.symbols, data);
+  const dates = ([...new Set(cfg.symbols.flatMap((s: string) => got[s].bars.map(b => b.d)))].sort() as string[]).filter(d => !to || d <= to);
   if (dates.length < 2) throw new HttpError(400, "株価データが足りません");
   const st: any = initialState(cfg.initialCash);
   st.lastDate = dates[dates.length - 2];
-  const data: Record<string, Bar[]> = Object.fromEntries(Object.entries(got).map(([k, v]) => [k, v.bars]));
   await addExtra(cfg, data, lookbackFrom(null));
   const name = String(body.name ?? "").trim().slice(0, 40) || `${(STRATEGIES as any)[cfg.strategy].label}（${cfg.symbols.join("・")}）`;
   const { data: bot, error } = await db.from("st_bots").insert({ user_id: userId, name, market, cfg, state: st, active: true }).select().single();
@@ -308,29 +331,41 @@ async function runBot(bot: any, preloaded?: Record<string, Bar[]>) {
   if (!data) {
     data = {};
     for (const s of cfg.symbols) {
-      try { await ensure(bot.market, s); data[s] = await loadBars(bot.market, s, lookbackFrom(bot.state.lastDate)); }
+      // 取り直しに失敗しても、保存済みの株価で続ける（そろうのを待つ判定は readyDate で行う）
+      try { await ensure(bot.market, s, false, RUN_REFRESH_MS); }
+      catch (e) { errors.push(`${s}: ${e instanceof Error ? e.message : e}`); }
+      try { data[s] = await loadBars(bot.market, s, lookbackFrom(bot.state.lastDate)); }
       catch (e) { errors.push(`${s}: ${e instanceof Error ? e.message : e}`); }
     }
-    await addExtra(cfg, data, lookbackFrom(bot.state.lastDate), errors);
+    await addExtra(cfg, data, lookbackFrom(bot.state.lastDate), errors, RUN_REFRESH_MS);
   }
-  const r = runDays(cfg, bot.state, data, { applyHalts: true });
+  const ready = readyDate(cfg.symbols, data);
+  const r = runDays(cfg, bot.state, data, { applyHalts: true, toDate: ready.to });
   const days = r.equity.length;
-  if (r.trades.length) {
-    const { error } = await db.from("st_trades").insert(r.trades.map(t => ({ ...t, bot_id: bot.id, user_id: bot.user_id })));
-    if (error) throw new HttpError(500, error.message);
-  }
-  if (days) {
-    const { error } = await db.from("st_equity").upsert(r.equity.map(e => ({ bot_id: bot.id, user_id: bot.user_id, d: e.d, equity: e.equity, cash: e.cash })));
-    if (error) throw new HttpError(500, error.message);
-  }
   const msgs = [
     days ? `${r.state.lastDate} までの${days}日分を処理（約定${r.trades.length}件）` : "新しい株価はまだありません",
+    ...(ready.waiting.length ? [`${ready.waiting.join("・")} の株価がまだ届いていないため、${ready.to} までで止めています`] : []),
+    ...(ready.stale.length ? [`${ready.stale.join("・")} は${STALE_DAYS}日以上新しい株価がないため、待たずに進めています`] : []),
     ...r.notes.slice(-3).map(n => `${n.d} ${n.msg}`),
     ...errors,
   ];
   const update: Record<string, unknown> = { state: r.state, last_run_at: new Date().toISOString(), last_message: msgs.join("\n").slice(0, 1000) };
   if (r.state.halted) { update.active = false; update.halted_reason = r.state.haltReason; }
-  await db.from("st_bots").update(update).eq("id", bot.id);
+  // 先に状態を保存する。読んだ時から last_run_at が変わっていたら、別の実行（自動実行と更新ボタンなど）が先に済ませているので何もしない
+  // （以前は同時に動くと、同じ約定が取引履歴に2回入り、通知も2回届いた）
+  let q = db.from("st_bots").update(update).eq("id", bot.id);
+  q = bot.last_run_at ? q.eq("last_run_at", bot.last_run_at) : q.is("last_run_at", null);
+  const { data: saved, error: saveErr } = await q.select("id");
+  if (saveErr) throw new HttpError(500, saveErr.message);
+  if (!saved?.length) return { processed: 0, trades: 0, halted: false, skipped: "別の実行と重なったため見送りました" };
+  if (r.trades.length) {
+    const { error } = await db.from("st_trades").insert(r.trades.map(t => ({ ...t, bot_id: bot.id, user_id: bot.user_id })));
+    if (error) throw new HttpError(500, "取引履歴の保存に失敗しました: " + error.message);
+  }
+  if (days) {
+    const { error } = await db.from("st_equity").upsert(r.equity.map(e => ({ bot_id: bot.id, user_id: bot.user_id, d: e.d, equity: e.equity, cash: e.cash })));
+    if (error) throw new HttpError(500, "資産の推移の保存に失敗しました: " + error.message);
+  }
   const summary = runSummary(bot, r);
   // 名前が「（動作テスト）」で始まるボットは通知しない
   if (summary && !String(bot.name).startsWith("（動作テスト）")) { try { await notify(bot.user_id, { title: `株ラボ｜${bot.name}`, body: summary, tag: `bot-${bot.id}`, url: "./#paper" }); } catch (e) { console.error(e); } }
@@ -338,8 +373,12 @@ async function runBot(bot: any, preloaded?: Record<string, Bar[]>) {
 }
 
 async function runAll() {
-  const { data: bots } = await db.from("st_bots").select("*").eq("active", true);
   const out: Record<string, unknown> = {};
+  // 恐怖指数は、ボットが使っていなくても週末のまとめ通知と市況タブで見るので、毎回新しくしておく
+  for (const s of ["VIX", "NKVI"]) {
+    try { await ensure("IX", s, false, RUN_REFRESH_MS); } catch (e) { out[`IX:${s}`] = { error: e instanceof Error ? e.message : String(e) }; }
+  }
+  const { data: bots } = await db.from("st_bots").select("*").eq("active", true);
   for (const b of bots ?? []) {
     try { out[b.id] = await runBot(b); }
     catch (e) {
